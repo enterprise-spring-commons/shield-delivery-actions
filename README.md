@@ -22,7 +22,8 @@ Nothing in this repository is project-specific or secret; every setting comes fr
    expanded), `k8-deploy/hooks/pre-build.sh` (may append `KEY=VALUE` docker build args to `$BUILD_ARGS_FILE`) and
    `k8-deploy/hooks/post-deploy.sh` (`$PUBLIC_URL`, `$NAMESPACE`, `$SERVICE`, `$ENVIRONMENT` and kubectl are available).
 
-Build: a repository with `pom.xml` is built with Maven (`maven_dependencies` are cloned over SSH and installed first);
+Build: a repository with `pom.xml` is built with Maven, `mvn package -DskipTests <maven_args>` (`maven_dependencies` are
+cloned over SSH and installed first);
 anything else is built by its `Dockerfile` alone.
 
 ## Per-environment settings (in each calling repository)

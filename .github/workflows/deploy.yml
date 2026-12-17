@@ -38,6 +38,10 @@ on:
         description: Private Maven projects to install first, in order, as owner/repo[@ref] separated by spaces
         type: string
         default: ""
+      maven_args:
+        description: Extra arguments for the Maven package build (e.g. -Pstandalone)
+        type: string
+        default: ""
       java_version:
         type: string
         default: "21"
@@ -133,6 +137,7 @@ jobs:
         shell: bash
         env:
           DEPS: ${{ inputs.maven_dependencies }}
+          MAVEN_ARGS_EXTRA: ${{ inputs.maven_args }}
         run: |
           set -euo pipefail
           for dep in $DEPS; do
@@ -143,7 +148,7 @@ jobs:
             mvn -B -q -f "$dir/pom.xml" install -DskipTests
             echo "::endgroup::"
           done
-          mvn -B -q package -DskipTests
+          mvn -B -q package -DskipTests $MAVEN_ARGS_EXTRA
 
       - name: Cloud login
         id: cloud

@@ -1,0 +1,25 @@
+# Copy to <service repo>/.github/workflows/deploy.yml and adjust the "with" block.
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        type: choice
+        options: [dev, it, uat, prod]
+        default: dev
+
+jobs:
+  deploy:
+    uses: enterprise-spring-commons/k8-delivery-actions/.github/workflows/deploy.yml@v1
+    with:
+      environment: ${{ inputs.environment }}
+      target: ${{ vars[format('K8S_TARGET_{0}', inputs.environment)] }}
+      # maven_dependencies: my-org/shared-lib my-org/other-lib@main
+      # profile_env_var: SPRING_PROFILES_ACTIVE
+      # health_path: /actuator/health
+    secrets:
+      cloud_credentials: ${{ secrets[format('CLOUD_CREDENTIALS_{0}', inputs.environment)] }}
+      app_secrets: ${{ secrets[format('APP_SECRETS_{0}', inputs.environment)] }}
+      git_deploy_keys: ${{ secrets.GIT_DEPLOY_KEYS }}

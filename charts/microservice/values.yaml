@@ -1,0 +1,74 @@
+# Defaults for every microservice. Projects override them in <project>/k8-deploy/k8-manifests/values.yaml;
+# the probe and env defaults below suit Spring Boot, other runtimes override probes.*.path.
+# Jenkins sets image.repository and image.tag on the command line.
+
+# app.kubernetes.io/part-of label; defaults to the release namespace (e.g. cognora, acharya).
+partOf: ""
+
+replicaCount: 1
+
+image:
+  repository: ""          # e.g. myacr.azurecr.io/orders-service (set by the pipeline)
+  tag: ""                 # e.g. 42-a1b2c3d (set by the pipeline)
+  pullPolicy: IfNotPresent
+
+# Created by the Jenkins pipeline: registry-pull by clusterSetup (any cloud), acr-pull by the older azureSetup.
+# A listed secret that does not exist in the namespace is ignored.
+imagePullSecrets:
+  - name: registry-pull
+  - name: acr-pull
+
+# Port the app listens on. Exported to the container as SERVER_PORT (Spring Boot reads it directly).
+containerPort: 8080
+
+# Extra JVM flags, passed via JAVA_TOOL_OPTIONS (the image ENTRYPOINT already sets MaxRAMPercentage).
+javaOpts: ""
+
+# Non-secret environment, rendered into a ConfigMap and loaded with envFrom.
+env:
+  # Spring Boot turns these on when it detects Kubernetes; set explicitly so the probe paths always exist.
+  MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED: "true"
+
+# Optional Secret whose keys become environment variables (created by Jenkins, never committed).
+existingSecret: ""
+
+service:
+  type: ClusterIP         # LoadBalancer exposes a public IP on AKS
+  port: 0                 # 0 = same as containerPort, so in-cluster URLs match the compose ones (svc:port)
+
+# Spring Boot enables the liveness/readiness health groups automatically when it detects Kubernetes.
+probes:
+  liveness:
+    path: /actuator/health/liveness
+    periodSeconds: 10
+    failureThreshold: 3
+  readiness:
+    path: /actuator/health/readiness
+    periodSeconds: 10
+    failureThreshold: 3
+  # Gives a slow JVM start up to 5 minutes before liveness takes over.
+  startup:
+    path: /actuator/health/liveness
+    periodSeconds: 5
+    failureThreshold: 60
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 384Mi
+  limits:
+    memory: 768Mi
+
+# Non-root uid/gid 1001; service Dockerfiles create a user with these ids.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1001
+  runAsGroup: 1001
+  fsGroup: 1001
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: ["ALL"]
+
+terminationGracePeriodSeconds: 30

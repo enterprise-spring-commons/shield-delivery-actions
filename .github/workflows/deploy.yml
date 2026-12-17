@@ -199,11 +199,11 @@ jobs:
           az aks show -n "$CLUSTER" -g "$RG" -o none 2>/dev/null || { echo "::error::Cluster $CLUSTER not found in $RG (provision is false)."; exit 1; }
           az aks wait -n "$CLUSTER" -g "$RG" --custom "provisioningState!='Updating' && provisioningState!='Creating' && provisioningState!='Scaling'" --interval 15 --timeout 1800
           if [ "$PROVISION" = "true" ]; then
-            pool=$(az aks nodepool list --cluster-name "$CLUSTER" -g "$RG" --query '[0].name' -o tsv)
-            count=$(az aks nodepool show --cluster-name "$CLUSTER" -g "$RG" -n "$pool" --query count -o tsv)
+            # az aks show/scale (cluster level, first node pool): the nodepool subcommands fail on some CLI versions.
+            count=$(az aks show -n "$CLUSTER" -g "$RG" --query 'agentPoolProfiles[0].count' -o tsv)
             if [ "$count" != "$NODE_COUNT" ]; then
-              echo "Scaling $pool from $count to $NODE_COUNT nodes"
-              az aks nodepool scale --cluster-name "$CLUSTER" -g "$RG" -n "$pool" --node-count "$NODE_COUNT" -o none \
+              echo "Scaling from $count to $NODE_COUNT nodes"
+              az aks scale -n "$CLUSTER" -g "$RG" --node-count "$NODE_COUNT" -o none \
                 || echo "::warning::Could not scale to $NODE_COUNT nodes (quota?); continuing with $count."
             fi
           fi

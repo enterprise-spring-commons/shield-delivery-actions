@@ -1,0 +1,5 @@
+# Sample app for the pipeline self-test (.github/workflows/self-test.yml).
+name: sample-fastapi
+project: samples
+stack: python
+run: uvicorn main:app --host 0.0.0.0 --port 8000

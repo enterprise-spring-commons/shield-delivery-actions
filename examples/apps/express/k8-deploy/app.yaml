@@ -1,0 +1,4 @@
+# Sample app for the pipeline self-test (.github/workflows/self-test.yml).
+name: sample-express
+project: samples
+stack: node-server

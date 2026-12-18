@@ -1,0 +1,26 @@
+# k8-deploy/app.yaml: what the delivery pipeline needs to know about this app. Every key is optional.
+name: orders-service          # release, image and Service name (default: the repository name)
+project: shop                 # groups apps; namespaces are per project, e.g. shop-dev (default: name up to the first '-')
+stack: java-maven             # java-maven | java-gradle | node-spa | node-server | python | dotnet | go
+                              # (default: detected from pom.xml, build.gradle, package.json, requirements.txt, go.mod, *.csproj)
+health: /actuator/health      # checked inside the cluster after each deploy (default: the stack's; "" = skip)
+
+# Private repositories built and installed before the app (Java), in order, as owner/repo[@ref].
+# Each needs a read-only deploy key in GIT_DEPLOY_KEYS.
+dependencies: []
+#  - my-org/my-parent-pom
+#  - my-org/my-common@v1.4.0
+
+buildArgs: ""                 # extra build arguments: Maven/Gradle flags (-Pprod), npm run build args, go package
+tests: false                  # run the tests during the build
+run: ""                       # start command for python / node-server images, e.g. uvicorn main:app --host 0.0.0.0 --port 8000
+dockerfile: ""                # default: ./Dockerfile if the app has one, else the stack's Dockerfile
+builderImage: ""              # override the stack's builder image; "none" skips the build step (multi-stage Dockerfiles)
+profileEnvVar: ""             # env var that receives the environment name, e.g. SPRING_PROFILES_ACTIVE
+
+# Also optional, next to this file:
+#   k8-manifests/values.yaml          chart values (port, env, resources, service type, replicas...)
+#   k8-manifests/values-<env>.yaml    per-environment overrides
+#   k8-manifests/extra/*.yaml         extra manifests applied before the app; ${NAMESPACE} and ${ENVIRONMENT} expanded
+#   hooks/pre-build.sh                before docker build; may append KEY=VALUE build args to $BUILD_ARGS_FILE
+#   hooks/post-deploy.sh              after a healthy deploy; $PUBLIC_URL is set when the Service is public

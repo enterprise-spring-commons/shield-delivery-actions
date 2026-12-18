@@ -1,6 +1,0 @@
-apiVersion: v2
-name: microservice
-description: Generic chart for a containerised microservice (defaults suit Spring Boot). Each project supplies its own values file in <project>/k8-deploy/k8-manifests/.
-type: application
-version: 0.1.0
-appVersion: "1.0.0"

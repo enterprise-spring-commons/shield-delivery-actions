@@ -1,0 +1,5 @@
+# Sample app for the pipeline self-test (.github/workflows/self-test.yml).
+name: sample-flask
+project: samples
+stack: python
+run: gunicorn -b 0.0.0.0:8000 app:app

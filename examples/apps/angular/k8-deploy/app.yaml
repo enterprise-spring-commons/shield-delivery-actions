@@ -1,0 +1,4 @@
+# Sample app for the pipeline self-test (.github/workflows/self-test.yml).
+name: sample-angular
+project: samples
+stack: node-spa

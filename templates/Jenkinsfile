@@ -1,0 +1,4 @@
+// Deploy this app with Jenkins: Build with Parameters → pick ENVIRONMENT → Build.
+// The same file in every repository, whatever the stack (see k8-deploy/app.yaml).
+@Library('shield-delivery-pipeline') _
+shieldDeploy()

@@ -1,350 +1,148 @@
-# Reusable workflow: build one service and deploy it to Kubernetes with the shared microservice Helm chart
-# (charts/microservice in this repository). Generic: nothing here is project-specific. Each project repository calls it
-# from a thin workflow and passes the target environment, its settings and its secrets (see README.md).
+# Shield delivery: build any app (Java, Node, Python, .NET, Go) and deploy it to the environment the developer picks.
 #
-# Per environment the caller passes:
-#   target             JSON: {"cloud":"aks"|"kubeconfig","cluster","resourceGroup","location","registry","namespace",
-#                            "nodeSize","nodeCount","provision"}   (a repository variable, e.g. K8S_TARGET_DEV)
-#   cloud_credentials  aks: {"clientId","clientSecret","tenantId","subscriptionId"}
-#                      kubeconfig: {"kubeconfig":"<base64>","registry":{"server","username","password"}}
-#   app_secrets        JSON map, becomes the Secret <service>-secrets (optional)
-#   git_deploy_keys    read-only SSH deploy keys for private build dependencies, each key's comment
-#                      "git@github.com:<owner>/<repo>.git" (optional)
+# Nothing here is project- or environment-specific:
+#   environments, stacks, the Helm chart and the steps themselves (bin/shield) live in shield-delivery-pipeline,
+#   which Jenkins uses too. This workflow checks it out and runs: resolve → build → connect → image → deploy → verify.
+#   The app describes itself in k8-deploy/app.yaml (see templates/app.yaml).
 #
-# Conventions in the calling repository:
-#   k8-deploy/k8-manifests/values.yaml         chart values (required)
-#   k8-deploy/k8-manifests/values-<env>.yaml   per-environment overrides (optional)
-#   k8-deploy/k8-manifests/extra/*.yaml        extra manifests applied first; ${NAMESPACE} and ${ENVIRONMENT} are expanded
-#   k8-deploy/hooks/pre-build.sh               runs before docker build; may append KEY=VALUE lines to $BUILD_ARGS_FILE
-#   k8-deploy/hooks/post-deploy.sh             runs after a healthy deploy; $PUBLIC_URL is set when there is one
-name: deploy
+# A project calls it from an identical .github/workflows/deploy.yml (templates/caller-deploy.yml) and passes the
+# secrets of the chosen environment: CLOUD_CREDENTIALS_<ENV>, APP_SECRETS_<ENV> and GIT_DEPLOY_KEYS.
+name: shield-deploy
 
 on:
   workflow_call:
     inputs:
       environment:
-        description: Environment name (dev, it, uat, prod, ...)
+        description: dev | it | uat | prod | ci (defined in shield-delivery-pipeline/environments/)
         type: string
         required: true
-      target:
-        description: Environment target JSON (see above)
+      confirm:
+        description: The service name, for environments with requireConfirmation (prod)
         type: string
-        required: true
+        default: ""
+      build_only:
+        description: Build and push the image without deploying it
+        type: boolean
+        default: false
+      app_path:
+        description: The app's directory in the repository (monorepos)
+        type: string
+        default: "."
       service:
-        description: Release, image and Service name (default the repository name)
-        type: string
-        default: ""
-      maven_dependencies:
-        description: Private Maven projects to install first, in order, as owner/repo[@ref] separated by spaces
-        type: string
-        default: ""
-      maven_args:
-        description: Extra arguments for the Maven package build (e.g. -Pstandalone)
-        type: string
-        default: ""
-      java_version:
-        type: string
-        default: "21"
-      health_path:
-        description: Path checked inside the cluster after the deploy (empty = skip)
-        type: string
-        default: /actuator/health
-      profile_env_var:
-        description: Container env var that receives the environment name (empty = none)
+        description: Default service name when k8-deploy/app.yaml has none (default the repository name)
         type: string
         default: ""
       pipeline_repository:
+        description: The repository with environments, stacks, chart and bin/shield
         type: string
-        default: enterprise-spring-commons/k8-delivery-actions
+        default: enterprise-spring-commons/shield-delivery-pipeline
       pipeline_ref:
         type: string
-        default: v1
+        default: main
     secrets:
       cloud_credentials:
-        required: true
+        description: The environment's cloud credentials (JSON; not needed for kind)
+        required: false
       app_secrets:
+        description: JSON object, becomes the Secret <service>-secrets
         required: false
       git_deploy_keys:
+        description: Read-only SSH deploy keys (pipeline repository and private build dependencies)
         required: false
     outputs:
       public_url:
-        description: http://<LoadBalancer IP>:<port> when the Service is public
+        description: http://<LoadBalancer IP>[:port] when the Service is public
         value: ${{ jobs.deploy.outputs.public_url }}
+      image:
+        value: ${{ jobs.deploy.outputs.image }}
 
 jobs:
   deploy:
+    name: ${{ inputs.build_only && 'build' || 'deploy' }} → ${{ inputs.environment }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     concurrency:
-      group: deploy-${{ inputs.environment }}-${{ inputs.service || github.event.repository.name }}
+      group: shield-${{ inputs.environment }}-${{ github.repository }}-${{ inputs.app_path }}
       cancel-in-progress: false
     outputs:
       public_url: ${{ steps.verify.outputs.public_url }}
+      image: ${{ steps.image.outputs.image }}
     env:
       ENVIRONMENT: ${{ inputs.environment }}
+      CONFIRM: ${{ inputs.confirm }}
+      APP_DIR: ${{ github.workspace }}/${{ inputs.app_path }}
       SERVICE: ${{ inputs.service || github.event.repository.name }}
-      TARGET: ${{ inputs.target }}
+      SHIELD_HOME: ${{ runner.temp }}/shield
+      SHIELD_STATE: ${{ runner.temp }}/shield-state
+      SHIELD_CACHE: ${{ runner.temp }}/shield-cache
+      SHIELD_BUILD_ID: ${{ github.run_number }}
+      HAS_KEYS: ${{ secrets.git_deploy_keys != '' }}
     steps:
-      - name: Check the target
-        id: target
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -z "$TARGET" ] || ! jq -e . >/dev/null 2>&1 <<<"$TARGET"; then
-            env_upper=$(tr '[:lower:]-' '[:upper:]_' <<<"$ENVIRONMENT")
-            echo "::error::No target for environment '$ENVIRONMENT': set the repository variable K8S_TARGET_${env_upper} (JSON)."
-            exit 1
-          fi
-          get() { jq -r --arg k "$1" --arg d "${2:-}" '.[$k] // $d | tostring' <<<"$TARGET"; }
-          {
-            echo "cloud=$(get cloud aks)"
-            echo "cluster=$(get cluster)"
-            echo "resource_group=$(get resourceGroup)"
-            echo "location=$(get location eastus)"
-            echo "registry=$(get registry)"
-            echo "namespace=$(get namespace "$ENVIRONMENT")"
-            echo "node_size=$(get nodeSize Standard_D2s_v3)"
-            echo "node_count=$(get nodeCount 1)"
-            echo "provision=$(get provision false)"
-          } >> "$GITHUB_OUTPUT"
-          echo "Deploying $SERVICE to $ENVIRONMENT: $(jq -c . <<<"$TARGET")"
-
       - uses: actions/checkout@v5
 
-      - name: Checkout the pipeline (chart)
-        uses: actions/checkout@v5
-        with:
-          repository: ${{ inputs.pipeline_repository }}
-          ref: ${{ inputs.pipeline_ref }}
-          path: .pipeline
-
       - name: Load deploy keys
-        if: inputs.maven_dependencies != ''
+        if: env.HAS_KEYS == 'true'
         uses: webfactory/ssh-agent@v0.9.1
         with:
           ssh-private-key: ${{ secrets.git_deploy_keys }}
 
-      - name: Set up Java
-        if: hashFiles('pom.xml') != ''
-        uses: actions/setup-java@v5
+      - name: Fetch the pipeline (${{ inputs.pipeline_repository }}@${{ inputs.pipeline_ref }})
+        shell: bash
+        env:
+          REPO: ${{ inputs.pipeline_repository }}
+          REF: ${{ inputs.pipeline_ref }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_KEYS" = true ]; then url="git@github.com:$REPO.git"; else url="https://github.com/$REPO.git"; fi
+          git clone -q --depth 1 --branch "$REF" "$url" "$SHIELD_HOME" || {
+            echo "::error::Cannot read $REPO: add its read-only deploy key to the secret GIT_DEPLOY_KEYS (scripts/configure-environment.sh)."
+            exit 1
+          }
+          echo "Pipeline $(git -C "$SHIELD_HOME" rev-parse --short HEAD)"
+
+      - name: Resolve app, environment and stack
+        id: resolve
+        shell: bash
+        run: bash "$SHIELD_HOME/bin/shield" resolve
+
+      - name: Cache dependencies
+        uses: actions/cache@v4
         with:
-          distribution: temurin
-          java-version: ${{ inputs.java_version }}
-          cache: maven
+          path: ${{ runner.temp }}/shield-cache
+          key: shield-${{ steps.resolve.outputs.stack }}-${{ hashFiles('**/pom.xml', '**/build.gradle*', '**/package-lock.json', '**/yarn.lock', '**/pnpm-lock.yaml', '**/requirements*.txt', '**/go.sum', '**/*.csproj') }}
+          restore-keys: shield-${{ steps.resolve.outputs.stack }}-
 
-      - name: Build (Maven)
-        if: hashFiles('pom.xml') != ''
+      - name: Build
         shell: bash
-        env:
-          DEPS: ${{ inputs.maven_dependencies }}
-          MAVEN_ARGS_EXTRA: ${{ inputs.maven_args }}
-        run: |
-          set -euo pipefail
-          for dep in $DEPS; do
-            repo="${dep%@*}"; ref=""; [ "$dep" != "$repo" ] && ref="${dep#*@}"
-            dir=".deps/${repo#*/}"
-            echo "::group::Install $dep"
-            git clone -q --depth 1 ${ref:+--branch "$ref"} "git@github.com:$repo.git" "$dir"
-            mvn -B -q -f "$dir/pom.xml" install -DskipTests
-            echo "::endgroup::"
-          done
-          mvn -B -q package -DskipTests $MAVEN_ARGS_EXTRA
-
-      - name: Cloud login
-        id: cloud
-        shell: bash
-        env:
-          CREDS: ${{ secrets.cloud_credentials }}
-          CLOUD: ${{ steps.target.outputs.cloud }}
-        run: |
-          set -euo pipefail
-          [ -n "$CREDS" ] || { echo "::error::cloud_credentials is empty for $ENVIRONMENT."; exit 1; }
-          case "$CLOUD" in
-            aks)
-              az login --service-principal -u "$(jq -r .clientId <<<"$CREDS")" -p "$(jq -r .clientSecret <<<"$CREDS")" \
-                --tenant "$(jq -r .tenantId <<<"$CREDS")" -o none
-              az account set -s "$(jq -r .subscriptionId <<<"$CREDS")"
-              ;;
-            kubeconfig)
-              mkdir -p ~/.kube
-              jq -r .kubeconfig <<<"$CREDS" | base64 -d > ~/.kube/config
-              chmod 600 ~/.kube/config
-              ;;
-            *) echo "::error::Unsupported cloud '$CLOUD' (aks, kubeconfig)"; exit 1 ;;
-          esac
-
-      - name: Provision (AKS)
-        if: steps.target.outputs.cloud == 'aks'
-        id: aks
-        shell: bash
-        env:
-          CLUSTER: ${{ steps.target.outputs.cluster }}
-          RG: ${{ steps.target.outputs.resource_group }}
-          LOCATION: ${{ steps.target.outputs.location }}
-          ACR: ${{ steps.target.outputs.registry }}
-          NODE_SIZE: ${{ steps.target.outputs.node_size }}
-          NODE_COUNT: ${{ steps.target.outputs.node_count }}
-          PROVISION: ${{ steps.target.outputs.provision }}
-        run: |
-          set -euo pipefail
-          if [ -z "$RG" ]; then
-            mapfile -t rgs < <(az group list --query '[].name' -o tsv)
-            [ "${#rgs[@]}" -eq 1 ] || { echo "::error::Found ${#rgs[@]} resource groups; set resourceGroup in the target."; exit 1; }
-            RG="${rgs[0]}"
-          fi
-          [ -n "$ACR" ] || { echo "::error::Set registry (ACR name) in the target."; exit 1; }
-          if [ "$PROVISION" = "true" ]; then
-            az acr show -n "$ACR" -g "$RG" -o none 2>/dev/null || az acr create -n "$ACR" -g "$RG" -l "$LOCATION" --sku Basic -o none
-            if ! az aks show -n "$CLUSTER" -g "$RG" -o none 2>/dev/null; then
-              az aks create -n "$CLUSTER" -g "$RG" -l "$LOCATION" --tier free \
-                --node-count "$NODE_COUNT" --node-vm-size "$NODE_SIZE" \
-                --network-plugin azure --network-plugin-mode overlay --generate-ssh-keys -o none
-            fi
-          fi
-          az aks show -n "$CLUSTER" -g "$RG" -o none 2>/dev/null || { echo "::error::Cluster $CLUSTER not found in $RG (provision is false)."; exit 1; }
-          az aks wait -n "$CLUSTER" -g "$RG" --custom "provisioningState!='Updating' && provisioningState!='Creating' && provisioningState!='Scaling'" --interval 15 --timeout 1800
-          if [ "$PROVISION" = "true" ]; then
-            # az aks show/scale (cluster level, first node pool): the nodepool subcommands fail on some CLI versions.
-            count=$(az aks show -n "$CLUSTER" -g "$RG" --query 'agentPoolProfiles[0].count' -o tsv)
-            if [ "$count" != "$NODE_COUNT" ]; then
-              echo "Scaling from $count to $NODE_COUNT nodes"
-              az aks scale -n "$CLUSTER" -g "$RG" --node-count "$NODE_COUNT" -o none \
-                || echo "::warning::Could not scale to $NODE_COUNT nodes (quota?); continuing with $count."
-            fi
-          fi
-          az aks get-credentials -n "$CLUSTER" -g "$RG" --overwrite-existing
-          az acr login -n "$ACR"
-          echo "registry_server=$(az acr show -n "$ACR" -g "$RG" --query loginServer -o tsv)" >> "$GITHUB_OUTPUT"
-
-      - name: Registry login (kubeconfig)
-        if: steps.target.outputs.cloud == 'kubeconfig'
-        id: reg
-        shell: bash
-        env:
-          CREDS: ${{ secrets.cloud_credentials }}
-        run: |
-          set -euo pipefail
-          server=$(jq -r .registry.server <<<"$CREDS")
-          jq -r .registry.password <<<"$CREDS" | docker login "$server" -u "$(jq -r .registry.username <<<"$CREDS")" --password-stdin
-          echo "registry_server=$server" >> "$GITHUB_OUTPUT"
-
-      - name: Prepare the namespace
-        id: ns
-        shell: bash
-        env:
-          NAMESPACE: ${{ steps.target.outputs.namespace }}
-          CLOUD: ${{ steps.target.outputs.cloud }}
-          REGISTRY: ${{ steps.aks.outputs.registry_server || steps.reg.outputs.registry_server }}
-          CREDS: ${{ secrets.cloud_credentials }}
-          APP_SECRETS: ${{ secrets.app_secrets }}
-        run: |
-          set -euo pipefail
-          kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
-          if [ "$CLOUD" = aks ]; then   # pull with the service principal (no role assignment needed)
-            user=$(jq -r .clientId <<<"$CREDS"); pass=$(jq -r .clientSecret <<<"$CREDS")
-          else
-            user=$(jq -r .registry.username <<<"$CREDS"); pass=$(jq -r .registry.password <<<"$CREDS")
-          fi
-          kubectl -n "$NAMESPACE" create secret docker-registry registry-pull --docker-server="$REGISTRY" \
-            --docker-username="$user" --docker-password="$pass" --dry-run=client -o yaml | kubectl apply -f -
-          if [ -n "${APP_SECRETS:-}" ]; then
-            jq -e 'type == "object"' >/dev/null <<<"$APP_SECRETS" || { echo "::error::app_secrets must be a JSON object"; exit 1; }
-            dir=$(mktemp -d); args=()
-            while IFS= read -r key; do
-              jq -j --arg k "$key" '.[$k] | tostring' <<<"$APP_SECRETS" > "$dir/$key"
-              args+=("--from-file=$key=$dir/$key")
-            done < <(jq -r 'keys[]' <<<"$APP_SECRETS")
-            kubectl -n "$NAMESPACE" create secret generic "$SERVICE-secrets" "${args[@]}" --dry-run=client -o yaml | kubectl apply -f -
-            rm -rf "$dir"
-          fi
-          if compgen -G "k8-deploy/k8-manifests/extra/*.yaml" >/dev/null; then
-            for f in k8-deploy/k8-manifests/extra/*.yaml; do
-              NAMESPACE="$NAMESPACE" ENVIRONMENT="$ENVIRONMENT" envsubst '${NAMESPACE} ${ENVIRONMENT}' < "$f" | kubectl -n "$NAMESPACE" apply -f -
-            done
-          fi
-          echo "registry=$REGISTRY" >> "$GITHUB_OUTPUT"
-
-      - name: Build and push the image
-        id: image
-        shell: bash
-        env:
-          NAMESPACE: ${{ steps.target.outputs.namespace }}
-          REGISTRY: ${{ steps.ns.outputs.registry }}
-        run: |
-          set -euo pipefail
-          export BUILD_ARGS_FILE="$RUNNER_TEMP/build-args"; : > "$BUILD_ARGS_FILE"
-          if [ -f k8-deploy/hooks/pre-build.sh ]; then
-            echo "::group::pre-build hook"; NAMESPACE="$NAMESPACE" REGISTRY="$REGISTRY" bash k8-deploy/hooks/pre-build.sh; echo "::endgroup::"
-          fi
-          args=()
-          while IFS= read -r line; do [ -n "$line" ] && args+=(--build-arg "$line"); done < "$BUILD_ARGS_FILE"
-          repo="$REGISTRY/$SERVICE"
-          tag="$ENVIRONMENT-$GITHUB_RUN_NUMBER-${GITHUB_SHA::7}"
-          docker build "${args[@]}" -t "$repo:$tag" .
-          docker push "$repo:$tag"
-          echo "repository=$repo" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+        run: bash "$SHIELD_HOME/bin/shield" build
 
       - uses: azure/setup-helm@v4
 
-      - name: Helm deploy
+      - name: Connect to the cluster
         shell: bash
         env:
-          NAMESPACE: ${{ steps.target.outputs.namespace }}
-          PROFILE_VAR: ${{ inputs.profile_env_var }}
-        run: |
-          set -euo pipefail
-          values=(-f k8-deploy/k8-manifests/values.yaml)
-          [ -f "k8-deploy/k8-manifests/values-$ENVIRONMENT.yaml" ] && values+=(-f "k8-deploy/k8-manifests/values-$ENVIRONMENT.yaml")
-          extra=()
-          [ -n "$PROFILE_VAR" ] && extra+=(--set-string "env.$PROFILE_VAR=$ENVIRONMENT")
-          helm upgrade --install "$SERVICE" .pipeline/charts/microservice -n "$NAMESPACE" "${values[@]}" "${extra[@]}" \
-            --set image.repository="${{ steps.image.outputs.repository }}" \
-            --set-string image.tag="${{ steps.image.outputs.tag }}" \
-            --wait --timeout 10m || {
-              echo "::error::helm upgrade failed"
-              kubectl -n "$NAMESPACE" get pods -o wide
-              kubectl -n "$NAMESPACE" describe pods -l app.kubernetes.io/instance="$SERVICE" | tail -60
-              kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/instance="$SERVICE" --tail=200 || true
-              exit 1
-            }
+          CLOUD_CREDENTIALS: ${{ secrets.cloud_credentials }}
+        run: bash "$SHIELD_HOME/bin/shield" connect
+
+      - name: Image
+        id: image
+        shell: bash
+        run: bash "$SHIELD_HOME/bin/shield" image
+
+      - name: Deploy
+        if: ${{ !inputs.build_only }}
+        shell: bash
+        env:
+          APP_SECRETS: ${{ secrets.app_secrets }}
+        run: bash "$SHIELD_HOME/bin/shield" deploy
 
       - name: Verify
         id: verify
+        if: ${{ !inputs.build_only }}
         shell: bash
-        env:
-          NAMESPACE: ${{ steps.target.outputs.namespace }}
-          HEALTH_PATH: ${{ inputs.health_path }}
-        run: |
-          set -euo pipefail
-          replicas=$(kubectl -n "$NAMESPACE" get deploy "$SERVICE" -o jsonpath='{.spec.replicas}')
-          port=$(kubectl -n "$NAMESPACE" get svc "$SERVICE" -o jsonpath='{.spec.ports[0].port}')
-          type=$(kubectl -n "$NAMESPACE" get svc "$SERVICE" -o jsonpath='{.spec.type}')
-          if [ "$replicas" != "0" ] && [ -n "$HEALTH_PATH" ]; then
-            kubectl -n "$NAMESPACE" run "hc-$SERVICE-$GITHUB_RUN_ID" --rm -i --restart=Never --image=curlimages/curl \
-              --command -- curl -fsS --retry 10 --retry-all-errors --retry-delay 5 --max-time 10 "http://$SERVICE:$port$HEALTH_PATH"
-            echo
-          fi
-          if [ "$type" = LoadBalancer ]; then
-            ip=""
-            for i in $(seq 1 60); do
-              ip=$(kubectl -n "$NAMESPACE" get svc "$SERVICE" -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
-              [ -n "$ip" ] && break; sleep 5
-            done
-            if [ -n "$ip" ]; then
-              url="http://$ip"; [ "$port" != 80 ] && url="$url:$port"
-              echo "public_url=$url" >> "$GITHUB_OUTPUT"
-              echo "$SERVICE ($ENVIRONMENT): $url" | tee -a "$GITHUB_STEP_SUMMARY"
-            else
-              echo "::warning::No LoadBalancer IP after 5 minutes"
-            fi
-          fi
-          kubectl -n "$NAMESPACE" get pods,svc -o wide
+        run: bash "$SHIELD_HOME/bin/shield" verify
 
-      - name: Post-deploy hook
-        if: hashFiles('k8-deploy/hooks/post-deploy.sh') != ''
+      - name: Clean up
+        if: always()
         shell: bash
-        env:
-          NAMESPACE: ${{ steps.target.outputs.namespace }}
-          PUBLIC_URL: ${{ steps.verify.outputs.public_url }}
-        run: bash k8-deploy/hooks/post-deploy.sh
+        run: '[ -x "$SHIELD_HOME/bin/shield" ] || [ -f "$SHIELD_HOME/bin/shield" ] && bash "$SHIELD_HOME/bin/shield" cleanup || true'

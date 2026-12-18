@@ -1,0 +1,69 @@
+# Self-test: every sample app (one per stack) is built, deployed to a throwaway kind cluster ("ci" environment)
+# and health-checked through the same reusable workflow projects use. Plus the environment guards.
+name: self-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      pipeline_ref:
+        description: shield-delivery-pipeline branch or tag to test
+        default: main
+  pull_request:
+  push:
+    branches: [main]
+    paths: [".github/workflows/**", "examples/**"]
+
+jobs:
+  stacks:
+    name: ${{ matrix.app }}
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [spring-maven, spring-gradle, express, react-vite, angular, fastapi, flask, django, dotnet-minimal, go-http]
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: ci
+      app_path: examples/apps/${{ matrix.app }}
+      pipeline_ref: ${{ inputs.pipeline_ref || 'main' }}
+    secrets:
+      git_deploy_keys: ${{ secrets.GIT_DEPLOY_KEYS }}
+
+  guards:
+    name: environment guards
+    runs-on: ubuntu-latest
+    env:
+      SHIELD_HOME: ${{ runner.temp }}/shield
+      APP_DIR: ${{ github.workspace }}/examples/apps/go-http
+    steps:
+      - uses: actions/checkout@v5
+      - uses: webfactory/ssh-agent@v0.9.1
+        with:
+          ssh-private-key: ${{ secrets.GIT_DEPLOY_KEYS }}
+      - name: Fetch the pipeline
+        run: git clone -q --depth 1 --branch "${{ inputs.pipeline_ref || 'main' }}" git@github.com:enterprise-spring-commons/shield-delivery-pipeline.git "$SHIELD_HOME"
+      - name: Each environment resolves, or is refused with a clear message
+        shell: bash
+        run: |
+          set -uo pipefail
+          expect() {   # expect ok|fail ENV [CONFIRM] [message]
+            local want=$1 env=$2 confirm=${3:-} msg=${4:-}
+            out=$(ENVIRONMENT=$env CONFIRM=$confirm SHIELD_STATE="$RUNNER_TEMP/state-$env-$RANDOM" GITHUB_ACTIONS= \
+                  bash "$SHIELD_HOME/bin/shield" resolve 2>&1); rc=$?
+            if { [ "$want" = ok ] && [ $rc -ne 0 ]; } || { [ "$want" = fail ] && [ $rc -eq 0 ]; } \
+               || { [ -n "$msg" ] && ! grep -q "$msg" <<<"$out"; }; then
+              echo "::error::$env (confirm '$confirm'): expected $want${msg:+ with '$msg'}, got exit $rc"; echo "$out"; return 1
+            fi
+            echo "✔ $env${confirm:+ (confirm $confirm)}: $want — $(tail -1 <<<"$out")"
+          }
+          rc=0
+          expect ok   dev  || rc=1
+          expect ok   ci   || rc=1
+          expect fail uat  ""                "is not configured yet" || rc=1
+          expect fail nope ""                "Unknown environment"   || rc=1
+          expect fail prod sample-go-http    "" || rc=1   # refused until prod.yaml is filled in and enabled
+          # The confirmation guard, on a copy of prod that is enabled.
+          yq '.enabled = true' "$SHIELD_HOME/environments/prod.yaml" > "$SHIELD_HOME/environments/prod-guard.yaml"
+          expect fail prod-guard ""              "needs confirmation" || rc=1
+          expect fail prod-guard wrong-name      "needs confirmation" || rc=1
+          expect ok   prod-guard sample-go-http  || rc=1
+          exit $rc

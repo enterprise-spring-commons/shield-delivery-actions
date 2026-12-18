@@ -1,47 +1,73 @@
-# k8-delivery-actions
+# shield-delivery-actions
 
-Generic GitHub Actions delivery to Kubernetes: build a service, push its image, and release it with a shared
-Helm chart — one reusable workflow for every service, project and environment (dev, it, uat, prod, ...).
-Nothing in this repository is project-specific or secret; every setting comes from the calling repository.
+Deploy any app to Kubernetes from GitHub Actions: **pick an environment, click Run**.
+It handles Java (Maven or Gradle, Spring Boot), Node (React, Angular or Vue single-page apps, and Node servers), Python (FastAPI, Flask or Django), .NET and Go.
 
-| Path | What it is |
+This repository holds only the **GitHub Actions engine**. Everything shared lives in [shield-delivery-pipeline](https://github.com/enterprise-spring-commons/shield-delivery-pipeline) (private), which the Jenkins pipeline uses too:
+- the environments (dev, it, uat, prod, ci);
+- the stacks;
+- the Helm chart;
+- the delivery steps (`bin/shield`).
+
+| Path | What |
 |---|---|
-| `.github/workflows/deploy.yml` | Reusable workflow (`workflow_call`): build → image → namespace/secrets → Helm → health check |
-| `charts/microservice/` | The shared Helm chart (Deployment, Service, env ConfigMap). Copy of `k8-delivery-pipeline/resources/charts/microservice`, the one Jenkins uses |
-| `examples/caller-deploy.yml` | The thin workflow a service repository adds |
-| `scripts/configure-environment.sh` | Stores an environment's target and credentials in many repositories at once (`gh`) |
-| `scripts/deploy-all.sh` | Deploys a whole project to one environment, in waves |
+| `.github/workflows/deploy.yml` | The reusable workflow. It checks out shield-delivery-pipeline, then runs `shield resolve → build → connect → image → deploy → verify`. |
+| `.github/workflows/self-test.yml` | Deploys one sample app per stack to a throwaway kind cluster, and tests the environment guards. |
+| `templates/` | The files an app repository needs: `caller-deploy.yml`, `Jenkinsfile` and `app.yaml`. |
+| `examples/apps/` | Sample apps: spring-maven, spring-gradle, express, react-vite, angular, fastapi, flask, django, dotnet-minimal, go-http. |
+| `scripts/configure-environment.sh` | Sets an environment's secrets on many repositories at once. |
+| `scripts/deploy-all.sh` | Deploys a whole project in waves, for example config service, then the APIs, then the gateway, then the UI. |
 
-## Onboarding a service
+## For developers: deploying
+1. Open your repository → **Actions** → **Deploy** → **Run workflow**.
+2. Pick the **environment**. For `prod`, also type the service name in **confirm**.
+3. Click **Run workflow**. The run summary shows the image, the namespace and the public URL, if there is one.
 
-1. Copy `examples/caller-deploy.yml` to `.github/workflows/deploy.yml`. Callers pass their settings and secrets
-   explicitly (`secrets: inherit` does not cross organizations).
-2. Add `k8-deploy/k8-manifests/values.yaml` (chart values: `containerPort`, `service`, `env`, `existingSecret`,
-   `resources`, ...). Optional `values-<env>.yaml` holds the per-environment differences (e.g. `replicaCount: 0`).
-3. Optional: `k8-deploy/k8-manifests/extra/*.yaml` (applied before the release, `${NAMESPACE}` and `${ENVIRONMENT}`
-   expanded), `k8-deploy/hooks/pre-build.sh` (may append `KEY=VALUE` docker build args to `$BUILD_ARGS_FILE`) and
-   `k8-deploy/hooks/post-deploy.sh` (`$PUBLIC_URL`, `$NAMESPACE`, `$SERVICE`, `$ENVIRONMENT` and kubectl are available).
+`ci` deploys to a throwaway cluster inside the runner. It needs no cloud account, so you can try a change there before dev.
 
-Build: a repository with `pom.xml` is built with Maven, `mvn package -DskipTests <maven_args>` (`maven_dependencies` are
-cloned over SSH and installed first);
-anything else is built by its `Dockerfile` alone.
+**Build only** builds the image without deploying it. In `ci` the image is only loaded into the throwaway cluster; in other environments it's also pushed to the registry.
 
-## Per-environment settings (in each calling repository)
+## Onboarding an app (once per repository)
+1. Copy `templates/caller-deploy.yml` to `.github/workflows/deploy.yml`. Change nothing; it's the same file in every repository.
+2. Copy `templates/Jenkinsfile` to `k8-deploy/ci-pipeline/Jenkinsfile`, if the project also uses Jenkins.
+3. Add `k8-deploy/app.yaml` (see `templates/app.yaml`). Every key is optional. A typical file:
+   ```yaml
+   stack: python
+   run: uvicorn main:app --host 0.0.0.0 --port 8000
+   ```
+4. Optional, under `k8-deploy/`:
 
-| Name | Kind | Content |
-|---|---|---|
-| `K8S_TARGET_<ENV>` | variable | `{"cloud":"aks","cluster":"…","resourceGroup":"" (auto when only one),"location":"eastus","registry":"<acr name>","namespace":"…","nodeSize":"Standard_D2s_v3","nodeCount":3,"provision":true}` — or `"cloud":"kubeconfig"` for any other cluster |
-| `CLOUD_CREDENTIALS_<ENV>` | secret | aks: service principal `{"clientId","clientSecret","tenantId","subscriptionId"}`; kubeconfig: `{"kubeconfig":"<base64>","registry":{"server","username","password"}}` |
-| `APP_SECRETS_<ENV>` | secret | JSON map, becomes the Kubernetes Secret `<service>-secrets` (reference it with `existingSecret`) |
-| `GIT_DEPLOY_KEYS` | secret | Read-only deploy keys of private build dependencies, concatenated; each key's comment is `git@github.com:<owner>/<repo>.git` |
+   | File | Purpose |
+   |---|---|
+   | `k8-manifests/values.yaml` | Chart values: port, env, resources, service type, replicas. |
+   | `k8-manifests/values-<env>.yaml` | Per-environment overrides. |
+   | `k8-manifests/extra/*.yaml` | Extra manifests applied before the app. |
+   | `hooks/pre-build.sh` | Runs before the image build. |
+   | `hooks/post-deploy.sh` | Runs after a healthy deploy. |
+5. Set the secrets:
+   ```bash
+   scripts/configure-environment.sh -e dev -o my-org -c sp.json -k deploy-keys my-repo
+   scripts/configure-environment.sh -e dev -o my-org -a my-repo-secrets.json my-repo
+   ```
 
-`provision: true` creates the ACR and AKS cluster when missing and scales the node pool to `nodeCount`; leave it
-`false` for shared or production clusters. On AKS the nodes pull with the service principal (`registry-pull` secret),
-so no role assignment is needed.
+   | Secret | Content |
+   |---|---|
+   | `CLOUD_CREDENTIALS_<ENV>` | AKS: `{"clientId","clientSecret","tenantId","subscriptionId"}`. Any other cluster: `{"kubeconfig":"<base64>","registry":{"server","username","password"}}`. `ci` needs none. |
+   | `APP_SECRETS_<ENV>` | A JSON object. It becomes the Kubernetes Secret `<service>-secrets`, and the chart loads it as environment variables. |
+   | `GIT_DEPLOY_KEYS` | Read-only SSH deploy keys, concatenated. One is for shield-delivery-pipeline; add one per private build dependency. Each key's comment is `git@github.com:<owner>/<repo>.git`. |
 
-```bash
-scripts/configure-environment.sh -e dev -o my-org -t dev-target.json -c dev-sp.json -k deploy-keys svc-a svc-b ui
-scripts/deploy-all.sh -e dev -o my-org "config" "svc-a svc-b" "ui"
-```
+   On the free GitHub plan there are no organization secrets, so every repository holds its own copy. The script sets many repositories in one go.
 
-Environments with no `K8S_TARGET_<ENV>` fail fast with a clear message.
+## How a deploy is assembled
+- **Environment:** `shield-delivery-pipeline/environments/<env>.yaml` sets the cloud (`aks`, `kubeconfig`, `utho` or `kind`), cluster, registry, namespace pattern (`{project}-dev`), node size and count, and whether to provision. It also has `enabled`, `requireConfirmation` and chart values. A `projects.<name>` section overrides any of these for one project.
+  - Environments not yet filled in (`enabled: false`) fail at once with `Environment 'uat' is not configured yet`.
+  - `requireConfirmation` (prod) refuses to run unless **confirm** is the service name.
+- **Stack:** `shield-delivery-pipeline/stacks/<stack>/` holds the builder image and `build.sh` (run in a container, the same under Jenkins), the default Dockerfile and default chart values (port, probes, user id, resources).
+  - An app's own `Dockerfile` wins over the stack's.
+  - `builderImage: none` skips the build step, for multi-stage Dockerfiles.
+- **Helm values,** in order: the chart's defaults, then the stack's, then the environment's, then the app's `values.yaml`, then its `values-<env>.yaml`.
+
+## Versions
+- Callers use `@v2`, which is moved forward for compatible changes.
+- The environments, stacks and steps come from shield-delivery-pipeline `main`, by default. Pin them with the `pipeline_ref` input.
+- `v1` is the older Maven-only workflow; it's kept so old runs still resolve.

@@ -32,9 +32,9 @@ jobs:
     name: environment guards
     runs-on: ubuntu-latest
     env:
-      SHIELD_HOME: ${{ runner.temp }}/shield
       APP_DIR: ${{ github.workspace }}/examples/apps/go-http
     steps:
+      - run: echo "SHIELD_HOME=$RUNNER_TEMP/shield" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
       - uses: webfactory/ssh-agent@v0.9.1
         with:
@@ -47,7 +47,7 @@ jobs:
           set -uo pipefail
           expect() {   # expect ok|fail ENV [CONFIRM] [message]
             local want=$1 env=$2 confirm=${3:-} msg=${4:-}
-            out=$(ENVIRONMENT=$env CONFIRM=$confirm SHIELD_STATE="$RUNNER_TEMP/state-$env-$RANDOM" GITHUB_ACTIONS= \
+            out=$(ENVIRONMENT=$env CONFIRM=$confirm SHIELD_STATE="$RUNNER_TEMP/state-$env-$RANDOM" GITHUB_ACTIONS='' \
                   bash "$SHIELD_HOME/bin/shield" resolve 2>&1); rc=$?
             if { [ "$want" = ok ] && [ $rc -ne 0 ]; } || { [ "$want" = fail ] && [ $rc -eq 0 ]; } \
                || { [ -n "$msg" ] && ! grep -q "$msg" <<<"$out"; }; then

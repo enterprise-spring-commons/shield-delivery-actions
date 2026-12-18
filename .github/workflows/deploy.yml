@@ -72,12 +72,18 @@ jobs:
       CONFIRM: ${{ inputs.confirm }}
       APP_DIR: ${{ github.workspace }}/${{ inputs.app_path }}
       SERVICE: ${{ inputs.service || github.event.repository.name }}
-      SHIELD_HOME: ${{ runner.temp }}/shield
-      SHIELD_STATE: ${{ runner.temp }}/shield-state
-      SHIELD_CACHE: ${{ runner.temp }}/shield-cache
       SHIELD_BUILD_ID: ${{ github.run_number }}
       HAS_KEYS: ${{ secrets.git_deploy_keys != '' }}
     steps:
+      - name: Paths
+        shell: bash
+        run: |
+          {
+            echo "SHIELD_HOME=$RUNNER_TEMP/shield"
+            echo "SHIELD_STATE=$RUNNER_TEMP/shield-state"
+            echo "SHIELD_CACHE=$RUNNER_TEMP/shield-cache"
+          } >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v5
 
       - name: Load deploy keys

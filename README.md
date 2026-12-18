@@ -67,6 +67,17 @@ This repository holds only the **GitHub Actions engine**. Everything shared live
   - `builderImage: none` skips the build step, for multi-stage Dockerfiles.
 - **Helm values,** in order: the chart's defaults, then the stack's, then the environment's, then the app's `values.yaml`, then its `values-<env>.yaml`.
 
+## Deploy Center inputs (optional)
+
+The Deploy Center (`shield-delivery-pipeline/.github/workflows/deploy-service.yml`, started from Jenkins `<project>/deploy-center`) calls `deploy.yml@v2` from the pipeline repository. It uses these optional inputs, which app callers do not need:
+
+| Input / secret | |
+|---|---|
+| `app_repository`, `app_ref` | check out the app from `owner/name@ref` instead of the calling repository; read with `github_app_id` + `github_app_private_key` (a GitHub App token) or `app_repository_token` |
+| `app_secrets_key` | `app_secrets` holds one object per service; this key picks the app's |
+| `snow_request` | ServiceNow change: in the summary and as the Deployment annotation `shield.io/change-request` |
+| `sonar_scan`, `fortify_scan`, `blackduck_scan` | scans after the build. A failed quality gate or policy check stops the deploy. Secrets: `sonar_token`, `sonar_host_url`; `fortify_ssc_url`, `fortify_ssc_token`, `fortify_sc_sast_token`; `blackduck_url`, `blackduck_api_token` |
+
 ## Versions
 - Callers use `@v2`, which is moved forward for compatible changes.
 - The environments, stacks and steps come from shield-delivery-pipeline `main`, by default. Pin them with the `pipeline_ref` input.

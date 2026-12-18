@@ -7,6 +7,9 @@
 #
 # A project calls it from an identical .github/workflows/deploy.yml (templates/caller-deploy.yml) and passes the
 # secrets of the chosen environment: CLOUD_CREDENTIALS_<ENV>, APP_SECRETS_<ENV> and GIT_DEPLOY_KEYS.
+# The Deploy Center (shield-delivery-pipeline/.github/workflows/deploy-service.yml) calls it from the pipeline
+# repository instead, with app_repository/app_ref (the app is checked out from there), app_secrets_key, the change
+# request and the scan switches. All of those are optional: app callers do not change.
 name: shield-deploy
 
 on:
@@ -39,6 +42,34 @@ on:
       pipeline_ref:
         type: string
         default: main
+      app_repository:
+        description: Check out the app from this repository (owner/name) instead of the calling one (Deploy Center)
+        type: string
+        default: ""
+      app_ref:
+        description: Branch, tag or commit of the app (default the caller's ref)
+        type: string
+        default: ""
+      app_secrets_key:
+        description: When set, app_secrets holds one object per service and this key picks the app's
+        type: string
+        default: ""
+      snow_request:
+        description: ServiceNow change number; shown in the summary and set as an annotation on the Deployment
+        type: string
+        default: ""
+      sonar_scan:
+        description: SonarQube scan with quality gate (secrets sonar_token, sonar_host_url)
+        type: boolean
+        default: false
+      fortify_scan:
+        description: Fortify ScanCentral SAST scan (secrets fortify_ssc_url, fortify_ssc_token, fortify_sc_sast_token)
+        type: boolean
+        default: false
+      blackduck_scan:
+        description: Black Duck scan with policy check (secrets blackduck_url, blackduck_api_token)
+        type: boolean
+        default: false
     secrets:
       cloud_credentials:
         description: The environment's cloud credentials (JSON; not needed for kind)
@@ -48,6 +79,28 @@ on:
         required: false
       git_deploy_keys:
         description: Read-only SSH deploy keys (pipeline repository and private build dependencies)
+        required: false
+      github_app_id:
+        description: GitHub App (installed on the app_repository owner) used to read app_repository
+        required: false
+      github_app_private_key:
+        required: false
+      app_repository_token:
+        description: Token that can read app_repository (instead of a GitHub App)
+        required: false
+      sonar_token:
+        required: false
+      sonar_host_url:
+        required: false
+      fortify_ssc_url:
+        required: false
+      fortify_ssc_token:
+        required: false
+      fortify_sc_sast_token:
+        required: false
+      blackduck_url:
+        required: false
+      blackduck_api_token:
         required: false
     outputs:
       public_url:
@@ -62,7 +115,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     concurrency:
-      group: shield-${{ inputs.environment }}-${{ github.repository }}-${{ inputs.app_path }}
+      group: shield-${{ inputs.environment }}-${{ inputs.app_repository || github.repository }}-${{ inputs.app_path }}
       cancel-in-progress: false
     outputs:
       public_url: ${{ steps.verify.outputs.public_url }}
@@ -74,6 +127,9 @@ jobs:
       SERVICE: ${{ inputs.service || github.event.repository.name }}
       SHIELD_BUILD_ID: ${{ github.run_number }}
       HAS_KEYS: ${{ secrets.git_deploy_keys != '' }}
+      HAS_APP: ${{ secrets.github_app_id != '' }}
+      SNOW_REQUEST: ${{ inputs.snow_request }}
+      SHIELD_SCANS: ${{ format('{0}{1}{2}', inputs.sonar_scan && 'sonar ' || '', inputs.fortify_scan && 'fortify ' || '', inputs.blackduck_scan && 'blackduck' || '') }}
     steps:
       - name: Paths
         shell: bash
@@ -84,7 +140,36 @@ jobs:
             echo "SHIELD_CACHE=$RUNNER_TEMP/shield-cache"
           } >> "$GITHUB_ENV"
 
+      - name: App repository
+        id: app
+        if: inputs.app_repository != ''
+        shell: bash
+        env:
+          APP_REPOSITORY: ${{ inputs.app_repository }}
+          HAS_TOKEN: ${{ secrets.app_repository_token != '' }}
+        run: |
+          echo "owner=${APP_REPOSITORY%%/*}" >> "$GITHUB_OUTPUT"
+          echo "name=${APP_REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+          if [ "$HAS_APP" != true ] && [ "$HAS_TOKEN" != true ] && [ "${APP_REPOSITORY%%/*}" != "${GITHUB_REPOSITORY%%/*}" ]; then
+            echo "::warning::No github_app_id/app_repository_token: reading $APP_REPOSITORY with the workflow token works only if it is public."
+          fi
+
+      - name: Token for the app repository
+        id: app-token
+        if: inputs.app_repository != '' && env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.github_app_id }}
+          private-key: ${{ secrets.github_app_private_key }}
+          owner: ${{ steps.app.outputs.owner }}
+          repositories: ${{ steps.app.outputs.name }}
+
       - uses: actions/checkout@v5
+        with:
+          repository: ${{ inputs.app_repository || github.repository }}
+          ref: ${{ inputs.app_ref }}
+          token: ${{ steps.app-token.outputs.token || secrets.app_repository_token || github.token }}
+          persist-credentials: false
 
       - name: Load deploy keys
         if: env.HAS_KEYS == 'true'
@@ -97,9 +182,12 @@ jobs:
         env:
           REPO: ${{ inputs.pipeline_repository }}
           REF: ${{ inputs.pipeline_ref }}
+          SELF_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [ "$HAS_KEYS" = true ]; then url="git@github.com:$REPO.git"; else url="https://github.com/$REPO.git"; fi
+          # Called from the pipeline repository itself (Deploy Center): its own token can read it.
+          if [ "$REPO" = "$GITHUB_REPOSITORY" ]; then url="https://x-access-token:$SELF_TOKEN@github.com/$REPO.git"
+          elif [ "$HAS_KEYS" = true ]; then url="git@github.com:$REPO.git"; else url="https://github.com/$REPO.git"; fi
           git clone -q --depth 1 --branch "$REF" "$url" "$SHIELD_HOME" || {
             echo "::error::Cannot read $REPO: add its read-only deploy key to the secret GIT_DEPLOY_KEYS (scripts/configure-environment.sh)."
             exit 1
@@ -122,6 +210,79 @@ jobs:
         shell: bash
         run: bash "$SHIELD_HOME/bin/shield" build
 
+      # ---- Scans (only those switched on). A failed quality gate or policy check stops the deploy. ----
+      - name: Scan · check secrets
+        if: inputs.sonar_scan || inputs.fortify_scan || inputs.blackduck_scan
+        shell: bash
+        env:
+          SONAR: ${{ inputs.sonar_scan && (secrets.sonar_token == '' || secrets.sonar_host_url == '') }}
+          FORTIFY: ${{ inputs.fortify_scan && (secrets.fortify_ssc_url == '' || secrets.fortify_ssc_token == '' || secrets.fortify_sc_sast_token == '') }}
+          BLACKDUCK: ${{ inputs.blackduck_scan && (secrets.blackduck_url == '' || secrets.blackduck_api_token == '') }}
+        run: |
+          missing=""
+          [ "$SONAR" != true ] || missing="$missing SONAR_TOKEN/SONAR_HOST_URL"
+          [ "$FORTIFY" != true ] || missing="$missing FORTIFY_SSC_URL/FORTIFY_SSC_TOKEN/FORTIFY_SC_SAST_TOKEN"
+          [ "$BLACKDUCK" != true ] || missing="$missing BLACKDUCK_URL/BLACKDUCK_API_TOKEN"
+          [ -z "$missing" ] || { echo "::error::Scans switched on without their secrets:$missing"; exit 1; }
+          # Compiled Java classes, for Sonar's Java analysis.
+          bins=$(find "$APP_DIR" -type d \( -path '*/target/classes' -o -path '*/build/classes/java/main' \) -not -path '*/node_modules/*' | paste -sd, -)
+          echo "JAVA_BINARIES=$bins" >> "$GITHUB_ENV"
+
+      - name: Scan · SonarQube
+        id: sonar
+        if: inputs.sonar_scan
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: ${{ secrets.sonar_token }}
+          SONAR_HOST_URL: ${{ secrets.sonar_host_url }}
+        with:
+          projectBaseDir: ${{ inputs.app_path }}
+          args: >
+            -Dsonar.projectKey=${{ env.SERVICE }}
+            -Dsonar.projectName=${{ env.SERVICE }}
+            -Dsonar.qualitygate.wait=true
+            -Dsonar.qualitygate.timeout=600
+            -Dsonar.exclusions=**/node_modules/**,.shield-out/**
+            ${{ env.JAVA_BINARIES != '' && format('-Dsonar.java.binaries={0}', env.JAVA_BINARIES) || '' }}
+
+      - name: Scan · Fortify
+        id: fortify
+        if: inputs.fortify_scan
+        uses: fortify/github-action@v1
+        env:
+          SSC_URL: ${{ secrets.fortify_ssc_url }}
+          SSC_TOKEN: ${{ secrets.fortify_ssc_token }}
+          SC_SAST_TOKEN: ${{ secrets.fortify_sc_sast_token }}
+          SSC_APP_VERSION: ${{ env.SERVICE }}:${{ inputs.environment }}
+          DO_WAIT: true
+          DO_POLICY_CHECK: true
+
+      - name: Scan · Black Duck
+        id: blackduck
+        if: inputs.blackduck_scan
+        shell: bash
+        env:
+          BLACKDUCK_URL: ${{ secrets.blackduck_url }}
+          BLACKDUCK_API_TOKEN: ${{ secrets.blackduck_api_token }}
+        run: |
+          set -euo pipefail
+          bash <(curl -fsSL https://detect.blackduck.com/detect10.sh) \
+            --blackduck.url="$BLACKDUCK_URL" --blackduck.api.token="$BLACKDUCK_API_TOKEN" \
+            --detect.project.name="$SERVICE" --detect.project.version.name="$ENVIRONMENT" \
+            --detect.source.path="$APP_DIR" --detect.accuracy.required=NONE \
+            --detect.excluded.directories=.shield-out,node_modules \
+            --detect.policy.check.fail.on.severities=BLOCKER,CRITICAL
+
+      - name: Scan · summary
+        if: always() && (inputs.sonar_scan || inputs.fortify_scan || inputs.blackduck_scan)
+        shell: bash
+        run: |
+          line="scans:"
+          [ -z "${{ steps.sonar.outcome }}" ] || line="$line sonar \`${{ steps.sonar.outcome }}\`"
+          [ -z "${{ steps.fortify.outcome }}" ] || line="$line · fortify \`${{ steps.fortify.outcome }}\`"
+          [ -z "${{ steps.blackduck.outcome }}" ] || line="$line · blackduck \`${{ steps.blackduck.outcome }}\`"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+
       - uses: azure/setup-helm@v4
 
       - name: Connect to the cluster
@@ -139,8 +300,18 @@ jobs:
         if: ${{ !inputs.build_only }}
         shell: bash
         env:
-          APP_SECRETS: ${{ secrets.app_secrets }}
-        run: bash "$SHIELD_HOME/bin/shield" deploy
+          APP_SECRETS_IN: ${{ secrets.app_secrets }}
+          APP_SECRETS_KEY: ${{ inputs.app_secrets_key }}
+        run: |
+          set -euo pipefail
+          APP_SECRETS=$APP_SECRETS_IN
+          # Deploy Center: one secret per project and environment, one object per service in it.
+          if [ -n "$APP_SECRETS_KEY" ] && [ -n "$APP_SECRETS_IN" ]; then
+            APP_SECRETS=$(jq -c --arg k "$APP_SECRETS_KEY" '.[$k] // empty' <<<"$APP_SECRETS_IN")
+            [ -n "$APP_SECRETS" ] || echo "No app secrets for $APP_SECRETS_KEY in this environment"
+          fi
+          export APP_SECRETS
+          bash "$SHIELD_HOME/bin/shield" deploy
 
       - name: Verify
         id: verify

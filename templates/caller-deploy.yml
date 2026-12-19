@@ -1,7 +1,8 @@
 # Deploy this app: Actions → Deploy → pick the environment → Run workflow.
-# The same file in every repository, whatever the stack. The app is described in k8-deploy/app.yaml; environments
-# are configured centrally in enterprise-spring-commons/shield-delivery-pipeline/environments/.
-# Secrets per environment: CLOUD_CREDENTIALS_<ENV>, APP_SECRETS_<ENV> (optional), and GIT_DEPLOY_KEYS.
+# The same file in every repository of a project, whatever the stack. The app is described in k8-deploy/app.yaml;
+# the environments in environments/<env>.yaml of the project's config repository (config_repository below).
+# Secrets: CLOUD_CREDENTIALS_<ENV>, APP_SECRETS_<ENV> (optional), GIT_DEPLOY_KEYS and CONFIG_DEPLOY_KEY
+# (scripts/configure-environment.sh).
 name: Deploy
 
 on:
@@ -28,7 +29,9 @@ jobs:
       environment: ${{ inputs.environment }}
       confirm: ${{ inputs.confirm }}
       build_only: ${{ inputs.build_only }}
+      config_repository: my-org/my-delivery-pipeline     # the project's config repository (environments/)
     secrets:
       cloud_credentials: ${{ secrets[format('CLOUD_CREDENTIALS_{0}', inputs.environment)] }}
       app_secrets: ${{ secrets[format('APP_SECRETS_{0}', inputs.environment)] }}
       git_deploy_keys: ${{ secrets.GIT_DEPLOY_KEYS }}
+      config_deploy_key: ${{ secrets.CONFIG_DEPLOY_KEY }}

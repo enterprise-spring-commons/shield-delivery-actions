@@ -34,7 +34,9 @@ jobs:
     env:
       APP_DIR: ${{ github.workspace }}/examples/apps/go-http
     steps:
-      - run: echo "SHIELD_HOME=$RUNNER_TEMP/shield" >> "$GITHUB_ENV"
+      - run: |
+          echo "SHIELD_HOME=$RUNNER_TEMP/shield" >> "$GITHUB_ENV"
+          echo "SHIELD_CONFIG=$RUNNER_TEMP/shield/examples" >> "$GITHUB_ENV"   # the generic environment templates
       - uses: actions/checkout@v5
       - uses: webfactory/ssh-agent@v0.9.1
         with:
@@ -62,7 +64,7 @@ jobs:
           expect fail nope ""                "Unknown environment"   || rc=1
           expect fail prod sample-go-http    "" || rc=1   # refused until prod.yaml is filled in and enabled
           # The confirmation guard, on a copy of prod that is enabled.
-          yq '.enabled = true' "$SHIELD_HOME/environments/prod.yaml" > "$SHIELD_HOME/environments/prod-guard.yaml"
+          yq '.enabled = true' "$SHIELD_CONFIG/environments/prod.yaml" > "$SHIELD_CONFIG/environments/prod-guard.yaml"
           expect fail prod-guard ""              "needs confirmation" || rc=1
           expect fail prod-guard wrong-name      "needs confirmation" || rc=1
           expect ok   prod-guard sample-go-http  || rc=1

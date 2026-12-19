@@ -1,0 +1,170 @@
+# Deploy Center: deploy one service of a project from the project's config repository (this one), so the app
+# repositories need no change. Started by Jenkins (<project>/deploy-center, shield-delivery-pipeline
+# vars/deployCenter.groovy), once per selected service, or by hand: Actions → Deploy service → Run workflow.
+# Copied from shield-delivery-actions/templates/deploy-service.yml. This repository holds environments/<env>.yaml and
+# projects/<project>.yaml; the steps, stacks and chart come from enterprise-spring-commons/shield-delivery-pipeline.
+#
+# The work itself is the reusable shield-delivery-actions deploy.yml@v2 (resolve → build → scans → image → deploy →
+# verify), with the app checked out from <org>/<service> (projects/<project>.yaml).
+#
+# Secrets of this repository (gh secret set ... -R <this repository>; names are case-insensitive):
+#   CLOUD_CREDENTIALS_<ENV>         the environment's cloud credentials (same JSON as on the app repositories)
+#   APP_SECRETS_<PROJECT>_<ENV>     {"<service>": {...app secrets...}, ...}; each service gets its own object
+#   GIT_DEPLOY_KEYS                 read-only SSH keys of shield-delivery-pipeline and private build dependencies
+#   Reading the app repository, one of:
+#     SHIELD_APP_ID + SHIELD_APP_PRIVATE_KEY   a GitHub App installed on the project's org (Contents: read)
+#     APP_REPOSITORY_TOKEN                     a token with read access to the project's repositories
+#   Scans (only when switched on): SONAR_TOKEN, SONAR_HOST_URL; FORTIFY_SSC_URL, FORTIFY_SSC_TOKEN,
+#     FORTIFY_SC_SAST_TOKEN; BLACKDUCK_URL, BLACKDUCK_API_TOKEN
+#   ServiceNow (optional): SNOW_CREDENTIALS = {"instance": "<name>", "user": "...", "password": "..."}; when set,
+#     the change must exist and be in the Implement state.
+name: Deploy service
+run-name: "${{ inputs.service }} → ${{ inputs.environment }}${{ inputs.snow_request != '' && format(' · {0}', inputs.snow_request) || '' }} [${{ inputs.request_id != '' && inputs.request_id || github.actor }}]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: Project (projects/<project>.yaml)
+        type: string
+        required: true
+      service:
+        description: Service (a repository listed in the project file)
+        type: string
+        required: true
+      environment:
+        description: Environment
+        type: choice
+        options: [dev, it, uat, prod, ci]
+        default: dev
+      ref:
+        description: Branch, tag or commit of the service (default the project's ref)
+        type: string
+        default: ""
+      snow_request:
+        description: ServiceNow change number (required where the environment says so)
+        type: string
+        default: ""
+      sonar_scan:
+        description: SonarQube scan
+        type: boolean
+        default: false
+      fortify_scan:
+        description: Fortify SAST scan
+        type: boolean
+        default: false
+      blackduck_scan:
+        description: Black Duck scan
+        type: boolean
+        default: false
+      build_only:
+        description: Build and push the image only (no deploy)
+        type: boolean
+        default: false
+      confirm:
+        description: "Environments with requireConfirmation (prod): the service name"
+        type: string
+        default: ""
+      request_id:
+        description: Set by the Deploy Center to find this run
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: gate · ${{ inputs.service }} → ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      app_repository: ${{ steps.check.outputs.app_repository }}
+      ref: ${{ steps.check.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            projects
+            environments
+
+      - name: Check project, service, environment and change request
+        id: check
+        shell: bash
+        env:
+          PROJECT: ${{ inputs.project }}
+          SERVICE: ${{ inputs.service }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          REF: ${{ inputs.ref }}
+          SNOW: ${{ inputs.snow_request }}
+          SNOW_CREDENTIALS: ${{ secrets.SNOW_CREDENTIALS }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          pf="projects/$PROJECT.yaml"; ef="environments/$ENVIRONMENT.yaml"
+          [ -f "$pf" ] || fail "Unknown project '$PROJECT' (projects/*.yaml)"
+          [ -f "$ef" ] || fail "Unknown environment '$ENVIRONMENT'"
+          SERVICE="$SERVICE" yq -e '.services[] | select(. == strenv(SERVICE))' "$pf" >/dev/null \
+            || fail "'$SERVICE' is not a service of $PROJECT (projects/$PROJECT.yaml)"
+          [ "$(yq -r '.enabled // true' "$ef")" = true ] || fail "Environment '$ENVIRONMENT' is not configured yet (environments/$ENVIRONMENT.yaml)"
+
+          rule=$(yq -r '.changeRequest // "optional"' "$ef")
+          pattern=$(yq -r '.changeRequestPattern // "^(CHG|RITM|REQ)[0-9]{7,}$"' "$ef")
+          if [ -z "$SNOW" ]; then
+            [ "$rule" != required ] || fail "$ENVIRONMENT needs a ServiceNow change number (snow_request)"
+          else
+            [[ "$SNOW" =~ $pattern ]] || fail "'$SNOW' is not a change number ($pattern)"
+            if [ -n "$SNOW_CREDENTIALS" ]; then
+              inst=$(jq -r .instance <<<"$SNOW_CREDENTIALS"); user=$(jq -r .user <<<"$SNOW_CREDENTIALS")
+              pass=$(jq -r .password <<<"$SNOW_CREDENTIALS"); echo "::add-mask::$pass"
+              state=$(curl -fsS -u "$user:$pass" -H 'Accept: application/json' \
+                  "https://$inst.service-now.com/api/now/table/change_request?sysparm_query=number=$SNOW&sysparm_fields=number,state&sysparm_display_value=true&sysparm_limit=1" \
+                | jq -r '.result[0].state // empty') || fail "Cannot reach ServiceNow ($inst) to check $SNOW"
+              [ -n "$state" ] || fail "$SNOW does not exist in ServiceNow"
+              [ "$state" = Implement ] || fail "$SNOW is in state '$state'; it must be Implement"
+              echo "$SNOW: $state"
+            fi
+          fi
+
+          org=$(yq -r .org "$pf")
+          ref=${REF:-$(yq -r '.ref // "main"' "$pf")}
+          echo "app_repository=$org/$SERVICE" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          {
+            echo "### $SERVICE → $ENVIRONMENT"
+            echo "repository \`$org/$SERVICE@$ref\` · change request \`${SNOW:-none}\` · scans: ${{ inputs.sonar_scan && 'sonar ' || '' }}${{ inputs.fortify_scan && 'fortify ' || '' }}${{ inputs.blackduck_scan && 'blackduck' || '' }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: gate
+    uses: enterprise-spring-commons/shield-delivery-actions/.github/workflows/deploy.yml@v2
+    with:
+      environment: ${{ inputs.environment }}
+      confirm: ${{ inputs.confirm }}
+      build_only: ${{ inputs.build_only }}
+      service: ${{ inputs.service }}
+      app_repository: ${{ needs.gate.outputs.app_repository }}
+      app_ref: ${{ needs.gate.outputs.ref }}
+      app_secrets_key: ${{ inputs.service }}
+      snow_request: ${{ inputs.snow_request }}
+      sonar_scan: ${{ inputs.sonar_scan }}
+      fortify_scan: ${{ inputs.fortify_scan }}
+      blackduck_scan: ${{ inputs.blackduck_scan }}
+      pipeline_repository: enterprise-spring-commons/shield-delivery-pipeline
+      pipeline_ref: main
+      config_repository: ${{ github.repository }}
+      config_ref: ${{ github.ref_name }}
+    secrets:
+      cloud_credentials: ${{ secrets[format('CLOUD_CREDENTIALS_{0}', inputs.environment)] }}
+      app_secrets: ${{ secrets[format('APP_SECRETS_{0}_{1}', inputs.project, inputs.environment)] }}
+      git_deploy_keys: ${{ secrets.GIT_DEPLOY_KEYS }}
+      github_app_id: ${{ secrets.SHIELD_APP_ID }}
+      github_app_private_key: ${{ secrets.SHIELD_APP_PRIVATE_KEY }}
+      app_repository_token: ${{ secrets.APP_REPOSITORY_TOKEN }}
+      sonar_token: ${{ secrets.SONAR_TOKEN }}
+      sonar_host_url: ${{ secrets.SONAR_HOST_URL }}
+      fortify_ssc_url: ${{ secrets.FORTIFY_SSC_URL }}
+      fortify_ssc_token: ${{ secrets.FORTIFY_SSC_TOKEN }}
+      fortify_sc_sast_token: ${{ secrets.FORTIFY_SC_SAST_TOKEN }}
+      blackduck_url: ${{ secrets.BLACKDUCK_URL }}
+      blackduck_api_token: ${{ secrets.BLACKDUCK_API_TOKEN }}

@@ -1,14 +1,15 @@
 # Shield delivery: build any app (Java, Node, Python, .NET, Go) and deploy it to the environment the developer picks.
 #
 # Nothing here is project- or environment-specific:
-#   environments, stacks, the Helm chart and the steps themselves (bin/shield) live in shield-delivery-pipeline,
-#   which Jenkins uses too. This workflow checks it out and runs: resolve → build → connect → image → deploy → verify.
+#   stacks, the Helm chart and the steps themselves (bin/shield) live in shield-delivery-pipeline, which Jenkins uses
+#   too; a project's environments (environments/<env>.yaml) live in its own config repository (config_repository).
+#   This workflow checks both out and runs: resolve → build → connect → image → deploy → verify.
 #   The app describes itself in k8-deploy/app.yaml (see templates/app.yaml).
 #
 # A project calls it from an identical .github/workflows/deploy.yml (templates/caller-deploy.yml) and passes the
 # secrets of the chosen environment: CLOUD_CREDENTIALS_<ENV>, APP_SECRETS_<ENV> and GIT_DEPLOY_KEYS.
-# The Deploy Center (shield-delivery-pipeline/.github/workflows/deploy-service.yml) calls it from the pipeline
-# repository instead, with app_repository/app_ref (the app is checked out from there), app_secrets_key, the change
+# The Deploy Center (templates/deploy-service.yml, copied into the project's config repository) calls it from there
+# instead, with app_repository/app_ref (the app is checked out from there), app_secrets_key, the change
 # request and the scan switches. All of those are optional: app callers do not change.
 name: shield-deploy
 
@@ -16,7 +17,7 @@ on:
   workflow_call:
     inputs:
       environment:
-        description: dev | it | uat | prod | ci (defined in shield-delivery-pipeline/environments/)
+        description: dev | it | uat | prod | ci (environments/<env>.yaml in the config repository)
         type: string
         required: true
       confirm:
@@ -40,6 +41,13 @@ on:
         type: string
         default: enterprise-spring-commons/shield-delivery-pipeline
       pipeline_ref:
+        type: string
+        default: main
+      config_repository:
+        description: The project's repository with environments/<env>.yaml (blank = the pipeline's generic examples)
+        type: string
+        default: ""
+      config_ref:
         type: string
         default: main
       app_repository:
@@ -79,6 +87,9 @@ on:
         required: false
       git_deploy_keys:
         description: Read-only SSH deploy keys (pipeline repository and private build dependencies)
+        required: false
+      config_deploy_key:
+        description: Read-only SSH deploy key of config_repository (not needed when the caller is that repository)
         required: false
       github_app_id:
         description: GitHub App (installed on the app_repository owner) used to read app_repository
@@ -127,6 +138,7 @@ jobs:
       SERVICE: ${{ inputs.service || github.event.repository.name }}
       SHIELD_BUILD_ID: ${{ github.run_number }}
       HAS_KEYS: ${{ secrets.git_deploy_keys != '' }}
+      HAS_CONFIG_KEY: ${{ secrets.config_deploy_key != '' }}
       HAS_APP: ${{ secrets.github_app_id != '' }}
       SNOW_REQUEST: ${{ inputs.snow_request }}
       SHIELD_SCANS: ${{ format('{0}{1}{2}', inputs.sonar_scan && 'sonar ' || '', inputs.fortify_scan && 'fortify ' || '', inputs.blackduck_scan && 'blackduck' || '') }}
@@ -172,10 +184,13 @@ jobs:
           persist-credentials: false
 
       - name: Load deploy keys
-        if: env.HAS_KEYS == 'true'
+        # Each key's comment is git@github.com:<owner>/<repo>.git, so several deploy keys can coexist.
+        if: env.HAS_KEYS == 'true' || env.HAS_CONFIG_KEY == 'true'
         uses: webfactory/ssh-agent@v0.9.1
         with:
-          ssh-private-key: ${{ secrets.git_deploy_keys }}
+          ssh-private-key: |
+            ${{ secrets.git_deploy_keys }}
+            ${{ secrets.config_deploy_key }}
 
       - name: Fetch the pipeline (${{ inputs.pipeline_repository }}@${{ inputs.pipeline_ref }})
         shell: bash
@@ -193,6 +208,27 @@ jobs:
             exit 1
           }
           echo "Pipeline $(git -C "$SHIELD_HOME" rev-parse --short HEAD)"
+
+      - name: Fetch the config (${{ inputs.config_repository }}@${{ inputs.config_ref }})
+        if: inputs.config_repository != ''
+        shell: bash
+        env:
+          REPO: ${{ inputs.config_repository }}
+          REF: ${{ inputs.config_ref }}
+          SELF_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/shield-config"
+          # Called from the config repository itself (Deploy Center): its own token can read it.
+          if [ "$REPO" = "$GITHUB_REPOSITORY" ]; then url="https://x-access-token:$SELF_TOKEN@github.com/$REPO.git"
+          elif [ "$HAS_CONFIG_KEY" = true ] || [ "$HAS_KEYS" = true ]; then url="git@github.com:$REPO.git"; else url="https://github.com/$REPO.git"; fi
+          git clone -q --depth 1 --branch "$REF" "$url" "$dir" || {
+            echo "::error::Cannot read $REPO: pass its read-only deploy key as the secret config_deploy_key (CONFIG_DEPLOY_KEY)."
+            exit 1
+          }
+          [ -d "$dir/environments" ] || { echo "::error::$REPO has no environments/ directory"; exit 1; }
+          echo "SHIELD_CONFIG=$dir" >> "$GITHUB_ENV"
+          echo "Config $REPO@$(git -C "$dir" rev-parse --short HEAD): $(ls "$dir/environments" | sed 's/\.yaml$//' | tr '\n' ' ')"
 
       - name: Resolve app, environment and stack
         id: resolve
